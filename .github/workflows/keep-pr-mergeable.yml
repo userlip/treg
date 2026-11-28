@@ -1,0 +1,107 @@
+# Keeps superdesigndev/treg#1780 (Scrappa listing, branch feat/catalog-scrappa) free of merge
+# conflicts. Daily: if GitHub reports the PR as conflicting, rebase the branch on upstream main,
+# take main's side for generated files only (tool counts in skills/plugins), rebuild them with
+# scripts/build_plugin.py, validate the catalog and push. Any other conflict, a failing validator
+# or failing tests fail the run, and GitHub emails the repo owner.
+name: Keep Scrappa PR mergeable
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebase even when the PR is not conflicting"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM: superdesigndev/treg
+  PR: "1780"
+  BRANCH: feat/catalog-scrappa
+
+jobs:
+  keep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check PR state
+        id: state
+        env:
+          GH_TOKEN: ${{ secrets.PR_KEEPER_TOKEN }}
+        run: |
+          for i in 1 2 3 4 5 6; do
+            json=$(gh api "repos/$UPSTREAM/pulls/$PR")
+            state=$(jq -r .state <<<"$json")
+            mergeable=$(jq -r .mergeable <<<"$json")
+            [ "$mergeable" != "null" ] && break
+            sleep 15
+          done
+          echo "state=$state mergeable=$mergeable $(jq -r .mergeable_state <<<"$json")"
+          if [ "$state" != "open" ]; then
+            echo "PR is $state (merged=$(jq -r .merged <<<"$json")): nothing to do."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          elif [ "$mergeable" = "false" ] || [ "${{ inputs.force }}" = "true" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No conflict: nothing to do."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out the PR branch
+        if: steps.state.outputs.run == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.PR_KEEPER_TOKEN }}
+
+      - name: Rebase on upstream main
+        if: steps.state.outputs.run == 'true'
+        run: |
+          git config user.name "userlip"
+          git config user.email "$(curl -s https://api.github.com/users/userlip | jq -r .id)+userlip@users.noreply.github.com"
+          git remote add up "https://github.com/$UPSTREAM.git"
+          git fetch -q up main
+          generated='^(dsh/skills/treg/SKILL\.md|skills/treg/SKILL\.md|plugins/[^/]+/skills/treg/SKILL\.md|plugins/.*/plugin\.json|\.claude-plugin/.*\.json)$'
+          if ! git rebase up/main; then
+            while [ -d .git/rebase-merge ] || [ -d .git/rebase-apply ]; do
+              for f in $(git diff --name-only --diff-filter=U); do
+                if [[ "$f" =~ $generated ]]; then
+                  git checkout --ours -- "$f" && git add "$f"
+                else
+                  echo "::error::Conflict in $f needs a human. Rebase stopped."
+                  git rebase --abort
+                  exit 1
+                fi
+              done
+              GIT_EDITOR=true git rebase --continue || true
+            done
+          fi
+          git log --oneline -5
+
+      - uses: astral-sh/setup-uv@v6
+        if: steps.state.outputs.run == 'true'
+
+      - name: Rebuild generated counts and validate
+        if: steps.state.outputs.run == 'true'
+        run: |
+          uv sync --frozen -q
+          uv run --frozen python scripts/build_plugin.py > /dev/null
+          uv run --frozen python scripts/build_plugin.py --check
+          uv run --frozen python scripts/catalog_validate.py --base up/main | grep -vE '^\s*WARN'
+          uv run --frozen python -m pytest -q tests/test_scrappa.py tests/test_oauth_registry.py \
+            tests/test_plugin.py tests/test_catalog_schema.py tests/test_capacity_collectors.py \
+            tests/test_capacity_overflow_routes.py tests/test_catalog_stats_refresh.py
+
+      - name: Push
+        if: steps.state.outputs.run == 'true'
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            git add -A
+            git commit -q --amend --no-edit
+          fi
+          git push --force-with-lease origin "HEAD:$BRANCH"
