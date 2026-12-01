@@ -1,5 +1,5 @@
 # Keeps superdesigndev/treg#1780 (Scrappa listing, branch feat/catalog-scrappa) free of merge
-# conflicts. Daily: if GitHub reports the PR as conflicting, rebase the branch on upstream main,
+# conflicts. Every 6 hours: if GitHub reports the PR as conflicting, rebase the branch on upstream main,
 # take main's side for generated files only (tool counts in skills/plugins), rebuild them with
 # scripts/build_plugin.py, validate the catalog and push. Any other conflict, a failing validator
 # or failing tests fail the run, and GitHub emails the repo owner.
@@ -7,7 +7,7 @@ name: Keep Scrappa PR mergeable
 
 on:
   schedule:
-    - cron: "17 5 * * *"
+    - cron: "17 */6 * * *"
   workflow_dispatch:
     inputs:
       force:
